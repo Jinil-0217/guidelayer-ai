@@ -1,5 +1,6 @@
 "use client";
 
+import GuideLayerAssistant from "@/app/components/guidelayer-assistant";
 import {
   GuideLayer,
   type GuideLayerActionResult,
@@ -26,6 +27,7 @@ const repositories = [
 
 export default function GitHubIntegrationPage() {
   const [status, setStatus] = useState<ConnectionStatus>("limited");
+  const [isAssistantOpen, setIsAssistantOpen] = useState(true);
   const [lastGuideLayerResult, setLastGuideLayerResult] =
     useState<GuideLayerActionResult | null>(null);
   const [screenContext, setScreenContext] =
@@ -36,6 +38,14 @@ export default function GitHubIntegrationPage() {
 
   const primaryTargetId =
     status === "connected" ? "reset-github-demo" : "github-reconnect-button";
+
+  const containerClassName = isAssistantOpen
+    ? "mx-auto max-w-5xl px-5 py-8 transition-[padding] duration-200 lg:px-8 lg:pr-[27rem]"
+    : "mx-auto max-w-5xl px-5 py-8 transition-[padding] duration-200 lg:px-8";
+
+  const headerClassName = isAssistantOpen
+    ? "mx-auto flex max-w-5xl items-center justify-between px-5 py-4 transition-[padding] duration-200 lg:px-8 lg:pr-[27rem]"
+    : "mx-auto flex max-w-5xl items-center justify-between px-5 py-4 transition-[padding] duration-200 lg:px-8";
 
   const reconnectGitHub = useCallback(() => {
     setStatus("reconnecting");
@@ -52,6 +62,23 @@ export default function GitHubIntegrationPage() {
   const refreshScreenContext = useCallback(() => {
     setScreenContext(GuideLayer.collectScreenContext());
   }, []);
+
+  const handleAssistantStateChanged = useCallback(() => {
+    window.setTimeout(() => {
+      refreshScreenContext();
+    }, 100);
+  }, [refreshScreenContext]);
+
+  const handleAssistantOpenChange = useCallback(
+    (open: boolean) => {
+      setIsAssistantOpen(open);
+
+      window.setTimeout(() => {
+        refreshScreenContext();
+      }, 250);
+    },
+    [refreshScreenContext],
+  );
 
   useEffect(() => {
     GuideLayer.init({
@@ -167,6 +194,7 @@ export default function GitHubIntegrationPage() {
 
   async function runResetAction() {
     const result = await GuideLayer.runAction("reset_github_demo");
+
     setLastGuideLayerResult(result);
     window.setTimeout(refreshScreenContext, 100);
   }
@@ -185,6 +213,7 @@ export default function GitHubIntegrationPage() {
 
   function runClearHighlight() {
     const result = GuideLayer.clearHighlight();
+
     setLastGuideLayerResult(result);
   }
 
@@ -210,9 +239,7 @@ export default function GitHubIntegrationPage() {
         <aside className="hidden border-r border-slate-200 bg-slate-950 text-white md:flex md:flex-col">
           <div className="border-b border-white/10 px-6 py-5">
             <p className="text-lg font-semibold">GuideLayer Demo</p>
-            <p className="mt-1 text-xs text-slate-400">
-              Developer platform
-            </p>
+            <p className="mt-1 text-xs text-slate-400">Developer platform</p>
           </div>
 
           <nav className="space-y-1 p-3 text-sm">
@@ -267,11 +294,12 @@ export default function GitHubIntegrationPage() {
 
         <main>
           <header className="border-b border-slate-200 bg-white">
-            <div className="mx-auto flex max-w-5xl items-center justify-between px-5 py-4 lg:px-8">
+            <div className={headerClassName}>
               <div>
                 <p className="text-xs font-medium text-slate-500">
                   Settings / Integrations
                 </p>
+
                 <p className="mt-1 font-semibold">GitHub</p>
               </div>
 
@@ -281,7 +309,7 @@ export default function GitHubIntegrationPage() {
             </div>
           </header>
 
-          <div className="mx-auto max-w-5xl px-5 py-8 lg:px-8">
+          <div className={containerClassName}>
             <div className="mb-8 flex flex-col justify-between gap-4 sm:flex-row sm:items-start">
               <div>
                 <h1 className="text-2xl font-semibold tracking-tight">
@@ -346,8 +374,7 @@ export default function GitHubIntegrationPage() {
                 </h2>
 
                 <p className="mt-1 text-sm text-emerald-800">
-                  All repositories granted to the GitHub App are now
-                  available.
+                  All repositories granted to the GitHub App are now available.
                 </p>
               </section>
             )}
@@ -360,7 +387,7 @@ export default function GitHubIntegrationPage() {
                   </h2>
 
                   <p className="mt-1 text-sm text-violet-900/80">
-                    The SDK is now collecting compact screen context and can
+                    The SDK is collecting compact screen context and can
                     highlight registered UI targets.
                   </p>
                 </div>
@@ -392,7 +419,7 @@ export default function GitHubIntegrationPage() {
                 </div>
               </div>
 
-              <div className="mt-4 grid gap-3 text-sm lg:grid-cols-4">
+              <div className="mt-4 grid gap-3 text-sm sm:grid-cols-2 xl:grid-cols-4">
                 <div className="rounded-lg border border-violet-100 bg-white p-3">
                   <p className="font-medium text-slate-900">
                     Registered actions
@@ -404,9 +431,7 @@ export default function GitHubIntegrationPage() {
                 </div>
 
                 <div className="rounded-lg border border-violet-100 bg-white p-3">
-                  <p className="font-medium text-slate-900">
-                    Tracked elements
-                  </p>
+                  <p className="font-medium text-slate-900">Tracked elements</p>
 
                   <p className="mt-1 text-slate-600">
                     {visibleElements.length}
@@ -414,9 +439,7 @@ export default function GitHubIntegrationPage() {
                 </div>
 
                 <div className="rounded-lg border border-violet-100 bg-white p-3">
-                  <p className="font-medium text-slate-900">
-                    Current route
-                  </p>
+                  <p className="font-medium text-slate-900">Current route</p>
 
                   <p className="mt-1 truncate text-slate-600">
                     {screenContext?.route ?? "Not collected yet"}
@@ -448,9 +471,7 @@ export default function GitHubIntegrationPage() {
                         key={element.id}
                         className="grid gap-2 px-3 py-2 text-xs sm:grid-cols-[1.2fr_0.8fr_1.5fr]"
                       >
-                        <p className="font-mono text-slate-800">
-                          {element.id}
-                        </p>
+                        <p className="font-mono text-slate-800">{element.id}</p>
 
                         <p className="text-slate-500">
                           {element.role}
@@ -537,17 +558,13 @@ export default function GitHubIntegrationPage() {
                     Last sync
                   </p>
 
-                  <p className="mt-2 text-2xl font-semibold">
-                    Just now
-                  </p>
+                  <p className="mt-2 text-2xl font-semibold">Just now</p>
                 </div>
               </div>
 
               <div className="p-5">
                 <div className="mb-4">
-                  <h2 className="font-semibold">
-                    Available repositories
-                  </h2>
+                  <h2 className="font-semibold">Available repositories</h2>
 
                   <p className="mt-1 text-sm text-slate-500">
                     Repositories GuideLayer Demo can currently access.
@@ -589,6 +606,13 @@ export default function GitHubIntegrationPage() {
           </div>
         </main>
       </div>
+
+      <GuideLayerAssistant
+        status={status}
+        isOpen={isAssistantOpen}
+        onOpenChange={handleAssistantOpenChange}
+        onStateChanged={handleAssistantStateChanged}
+      />
     </div>
   );
 }

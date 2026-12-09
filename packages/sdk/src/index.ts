@@ -40,6 +40,7 @@ export type GuideLayerElementContext = {
   tagName: string;
   disabled: boolean;
   visible: boolean;
+  occluded: boolean;
   rect: {
     x: number;
     y: number;
@@ -71,16 +72,34 @@ export type HighlightElementOptions = {
   durationMs?: number;
 };
 
+type Box = {
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
+  width: number;
+  height: number;
+};
+
 const HIGHLIGHT_LAYER_ID = "guidelayer-highlight-layer";
 const HIGHLIGHT_BOX_ID = "guidelayer-highlight-box";
 const HIGHLIGHT_LABEL_ID = "guidelayer-highlight-label";
+
+const HIGHLIGHT_Z_INDEX = 2147482000;
+const VIEWPORT_MARGIN = 8;
+const BOX_PADDING = 8;
+const SCROLL_MARGIN = 96;
 
 class GuideLayerClient {
   private workspaceId: string | null = null;
   private user: GuideLayerInitOptions["user"] = undefined;
   private getContextProvider: GuideLayerInitOptions["getContext"] = undefined;
   private actions = new Map<string, GuideLayerActionDefinition>();
+  private obstructions = new Map<string, () => DOMRect | null>();
   private highlightTimeout: number | null = null;
+  private activeHighlight: { element: HTMLElement; label: string } | null =
+    null;
+  private repositionHandler: (() => void) | null = null;
 
   init(options: GuideLayerInitOptions) {
     this.workspaceId = options.workspaceId;
@@ -114,6 +133,14 @@ class GuideLayerClient {
     }));
   }
 
+  registerObstruction(id: string, getRect: () => DOMRect | null) {
+    this.obstructions.set(id, getRect);
+  }
+
+  unregisterObstruction(id: string) {
+    this.obstructions.delete(id);
+  }
+
   getContext(): GuideLayerScreenContext {
     return this.collectScreenContext();
   }
@@ -135,9 +162,11 @@ class GuideLayerClient {
       };
     }
 
+    const obstructionRects = this.getObstructionRects();
+
     const elements = Array.from(
       document.querySelectorAll<HTMLElement>("[data-guidelayer-id]"),
-    ).map((element) => this.getElementContext(element));
+    ).map((element) => this.getElementContext(element, obstructionRects));
 
     return {
       workspaceId: this.workspaceId,
@@ -233,17 +262,7 @@ class GuideLayerClient {
       };
     }
 
-    this.clearHighlight();
-
-    element.scrollIntoView({
-      behavior: "auto",
-      block: "center",
-      inline: "nearest",
-    });
-
-    const rect = element.getBoundingClientRect();
-
-    if (rect.width <= 0 || rect.height <= 0) {
+    if (!this.isVisible(element)) {
       return {
         ok: false,
         action: "highlight_element",
@@ -253,25 +272,31 @@ class GuideLayerClient {
 
     const label = options.label ?? id;
 
-    this.renderHighlight(rect, label);
+    this.cancelHighlightTimeout();
+    this.scrollIntoViewIfNeeded(element);
+
+    this.activeHighlight = {
+      element,
+      label,
+    };
+
+    this.renderActiveHighlight();
+    this.startTrackingHighlight();
 
     window.requestAnimationFrame(() => {
-      const updatedRect = element.getBoundingClientRect();
-
-      if (updatedRect.width > 0 && updatedRect.height > 0) {
-        this.renderHighlight(updatedRect, label);
-      }
+      this.renderActiveHighlight();
     });
 
     if (options.durationMs && options.durationMs > 0) {
-      if (this.highlightTimeout) {
-        window.clearTimeout(this.highlightTimeout);
-      }
-
       this.highlightTimeout = window.setTimeout(() => {
         this.clearHighlight();
       }, options.durationMs);
     }
+
+    const occluded = this.isOccluded(
+      this.toBox(element.getBoundingClientRect()),
+      this.getObstructionRects(),
+    );
 
     return {
       ok: true,
@@ -279,6 +304,7 @@ class GuideLayerClient {
       output: {
         id,
         label,
+        occluded,
       },
     };
   }
@@ -292,11 +318,9 @@ class GuideLayerClient {
       };
     }
 
-    if (this.highlightTimeout) {
-      window.clearTimeout(this.highlightTimeout);
-      this.highlightTimeout = null;
-    }
-
+    this.cancelHighlightTimeout();
+    this.stopTrackingHighlight();
+    this.activeHighlight = null;
     document.getElementById(HIGHLIGHT_LAYER_ID)?.remove();
 
     return {
@@ -305,7 +329,287 @@ class GuideLayerClient {
     };
   }
 
-  private getElementContext(element: HTMLElement): GuideLayerElementContext {
+  private scrollIntoViewIfNeeded(element: HTMLElement) {
+    const rect = element.getBoundingClientRect();
+
+    const isFullyVisible =
+      rect.top >= SCROLL_MARGIN &&
+      rect.bottom <= window.innerHeight - SCROLL_MARGIN;
+
+    if (isFullyVisible) {
+      return;
+    }
+
+    element.scrollIntoView({
+      behavior: "auto",
+      block: "center",
+      inline: "nearest",
+    });
+  }
+
+  private startTrackingHighlight() {
+    if (this.repositionHandler) {
+      return;
+    }
+
+    this.repositionHandler = () => {
+      this.renderActiveHighlight();
+    };
+
+    window.addEventListener("scroll", this.repositionHandler, true);
+    window.addEventListener("resize", this.repositionHandler);
+  }
+
+  private stopTrackingHighlight() {
+    if (!this.repositionHandler) {
+      return;
+    }
+
+    window.removeEventListener("scroll", this.repositionHandler, true);
+    window.removeEventListener("resize", this.repositionHandler);
+    this.repositionHandler = null;
+  }
+
+  private cancelHighlightTimeout() {
+    if (this.highlightTimeout) {
+      window.clearTimeout(this.highlightTimeout);
+      this.highlightTimeout = null;
+    }
+  }
+
+  private renderActiveHighlight() {
+    if (!this.activeHighlight) {
+      return;
+    }
+
+    const { element, label } = this.activeHighlight;
+
+    if (!element.isConnected || !this.isVisible(element)) {
+      this.clearHighlight();
+      return;
+    }
+
+    const rect = element.getBoundingClientRect();
+    const nodes = this.ensureHighlightNodes();
+
+    const boxWidth = rect.width + BOX_PADDING * 2;
+    const boxHeight = rect.height + BOX_PADDING * 2;
+
+    const boxLeft = this.clamp(
+      rect.left - BOX_PADDING,
+      VIEWPORT_MARGIN,
+      window.innerWidth - boxWidth - VIEWPORT_MARGIN,
+    );
+
+    const boxTop = this.clamp(
+      rect.top - BOX_PADDING,
+      VIEWPORT_MARGIN,
+      window.innerHeight - boxHeight - VIEWPORT_MARGIN,
+    );
+
+    nodes.box.style.left = `${boxLeft}px`;
+    nodes.box.style.top = `${boxTop}px`;
+    nodes.box.style.width = `${boxWidth}px`;
+    nodes.box.style.height = `${boxHeight}px`;
+
+    nodes.label.textContent = label;
+
+    const labelRect = nodes.label.getBoundingClientRect();
+
+    const box: Box = {
+      left: boxLeft,
+      top: boxTop,
+      right: boxLeft + boxWidth,
+      bottom: boxTop + boxHeight,
+      width: boxWidth,
+      height: boxHeight,
+    };
+
+    const position = this.findLabelPosition(
+      box,
+      labelRect.width,
+      labelRect.height,
+    );
+
+    nodes.label.style.left = `${position.left}px`;
+    nodes.label.style.top = `${position.top}px`;
+  }
+
+  private findLabelPosition(
+    box: Box,
+    labelWidth: number,
+    labelHeight: number,
+  ) {
+    const obstructions = this.getObstructionRects();
+
+    const candidates = [
+      { left: box.left, top: box.top - labelHeight - BOX_PADDING },
+      { left: box.left, top: box.bottom + BOX_PADDING },
+      {
+        left: box.right - labelWidth,
+        top: box.top - labelHeight - BOX_PADDING,
+      },
+      { left: box.right - labelWidth, top: box.bottom + BOX_PADDING },
+      { left: box.left, top: box.top + box.height / 2 - labelHeight / 2 },
+    ];
+
+    for (const candidate of candidates) {
+      const left = this.clamp(
+        candidate.left,
+        VIEWPORT_MARGIN,
+        window.innerWidth - labelWidth - VIEWPORT_MARGIN,
+      );
+
+      const top = this.clamp(
+        candidate.top,
+        VIEWPORT_MARGIN,
+        window.innerHeight - labelHeight - VIEWPORT_MARGIN,
+      );
+
+      const labelBox: Box = {
+        left,
+        top,
+        right: left + labelWidth,
+        bottom: top + labelHeight,
+        width: labelWidth,
+        height: labelHeight,
+      };
+
+      const hitsObstruction = obstructions.some((obstruction) =>
+        this.intersects(labelBox, obstruction),
+      );
+
+      if (!hitsObstruction) {
+        return { left, top };
+      }
+    }
+
+    return {
+      left: this.clamp(
+        box.left,
+        VIEWPORT_MARGIN,
+        window.innerWidth - labelWidth - VIEWPORT_MARGIN,
+      ),
+      top: this.clamp(
+        box.top - labelHeight - BOX_PADDING,
+        VIEWPORT_MARGIN,
+        window.innerHeight - labelHeight - VIEWPORT_MARGIN,
+      ),
+    };
+  }
+
+  private ensureHighlightNodes() {
+    const existingLayer = document.getElementById(HIGHLIGHT_LAYER_ID);
+
+    if (existingLayer) {
+      return {
+        box: document.getElementById(HIGHLIGHT_BOX_ID) as HTMLElement,
+        label: document.getElementById(HIGHLIGHT_LABEL_ID) as HTMLElement,
+      };
+    }
+
+    const layer = document.createElement("div");
+    layer.id = HIGHLIGHT_LAYER_ID;
+    layer.style.position = "fixed";
+    layer.style.inset = "0";
+    layer.style.pointerEvents = "none";
+    layer.style.zIndex = String(HIGHLIGHT_Z_INDEX);
+
+    const box = document.createElement("div");
+    box.id = HIGHLIGHT_BOX_ID;
+    box.style.position = "fixed";
+    box.style.border = "3px solid #7c3aed";
+    box.style.borderRadius = "14px";
+    box.style.boxShadow =
+      "0 0 0 9999px rgba(15, 23, 42, 0.35), 0 20px 45px rgba(124, 58, 237, 0.35)";
+    box.style.background = "rgba(124, 58, 237, 0.08)";
+
+    const label = document.createElement("div");
+    label.id = HIGHLIGHT_LABEL_ID;
+    label.style.position = "fixed";
+    label.style.maxWidth = "320px";
+    label.style.borderRadius = "999px";
+    label.style.background = "#7c3aed";
+    label.style.color = "#ffffff";
+    label.style.padding = "8px 12px";
+    label.style.fontFamily = "Arial, Helvetica, system-ui, sans-serif";
+    label.style.fontSize = "13px";
+    label.style.fontWeight = "700";
+    label.style.whiteSpace = "nowrap";
+    label.style.boxShadow = "0 12px 28px rgba(15, 23, 42, 0.28)";
+
+    layer.appendChild(box);
+    layer.appendChild(label);
+    document.body.appendChild(layer);
+
+    return {
+      box,
+      label,
+    };
+  }
+
+  private getObstructionRects() {
+    const rects: DOMRect[] = [];
+
+    for (const getRect of this.obstructions.values()) {
+      const rect = getRect();
+
+      if (rect && rect.width > 0 && rect.height > 0) {
+        rects.push(rect);
+      }
+    }
+
+    return rects;
+  }
+
+  private intersects(box: Box, obstruction: DOMRect) {
+    return (
+      box.left < obstruction.right &&
+      box.right > obstruction.left &&
+      box.top < obstruction.bottom &&
+      box.bottom > obstruction.top
+    );
+  }
+
+  private isOccluded(box: Box, obstructions: DOMRect[]) {
+    const area = box.width * box.height;
+
+    if (area <= 0) {
+      return false;
+    }
+
+    return obstructions.some((obstruction) => {
+      const overlapWidth = Math.max(
+        0,
+        Math.min(box.right, obstruction.right) -
+          Math.max(box.left, obstruction.left),
+      );
+
+      const overlapHeight = Math.max(
+        0,
+        Math.min(box.bottom, obstruction.bottom) -
+          Math.max(box.top, obstruction.top),
+      );
+
+      return (overlapWidth * overlapHeight) / area > 0.5;
+    });
+  }
+
+  private toBox(rect: DOMRect): Box {
+    return {
+      left: rect.left,
+      top: rect.top,
+      right: rect.right,
+      bottom: rect.bottom,
+      width: rect.width,
+      height: rect.height,
+    };
+  }
+
+  private getElementContext(
+    element: HTMLElement,
+    obstructions: DOMRect[],
+  ): GuideLayerElementContext {
     const rect = element.getBoundingClientRect();
 
     return {
@@ -318,6 +622,7 @@ class GuideLayerClient {
       tagName: element.tagName.toLowerCase(),
       disabled: this.isDisabled(element),
       visible: this.isVisible(element),
+      occluded: this.isOccluded(this.toBox(rect), obstructions),
       rect: {
         x: Math.round(rect.x),
         y: Math.round(rect.y),
@@ -432,72 +737,6 @@ class GuideLayerClient {
       style.visibility !== "hidden" &&
       style.opacity !== "0"
     );
-  }
-
-  private renderHighlight(rect: DOMRect, label: string) {
-    document.getElementById(HIGHLIGHT_LAYER_ID)?.remove();
-
-    const layer = document.createElement("div");
-    layer.id = HIGHLIGHT_LAYER_ID;
-    layer.style.position = "fixed";
-    layer.style.inset = "0";
-    layer.style.pointerEvents = "none";
-    layer.style.zIndex = "2147483647";
-
-    const boxWidth = rect.width + 16;
-    const boxHeight = rect.height + 16;
-    const boxLeft = this.clamp(rect.left - 8, 8, window.innerWidth - boxWidth - 8);
-    const boxTop = this.clamp(rect.top - 8, 8, window.innerHeight - boxHeight - 8);
-
-    const box = document.createElement("div");
-    box.id = HIGHLIGHT_BOX_ID;
-    box.style.position = "fixed";
-    box.style.left = `${boxLeft}px`;
-    box.style.top = `${boxTop}px`;
-    box.style.width = `${boxWidth}px`;
-    box.style.height = `${boxHeight}px`;
-    box.style.border = "3px solid #7c3aed";
-    box.style.borderRadius = "14px";
-    box.style.boxShadow =
-      "0 0 0 9999px rgba(15, 23, 42, 0.35), 0 20px 45px rgba(124, 58, 237, 0.35)";
-    box.style.background = "rgba(124, 58, 237, 0.08)";
-
-    const labelElement = document.createElement("div");
-    labelElement.id = HIGHLIGHT_LABEL_ID;
-    labelElement.textContent = label;
-    labelElement.style.position = "fixed";
-    labelElement.style.maxWidth = "320px";
-    labelElement.style.borderRadius = "999px";
-    labelElement.style.background = "#7c3aed";
-    labelElement.style.color = "white";
-    labelElement.style.padding = "8px 12px";
-    labelElement.style.fontFamily =
-      "Arial, Helvetica, system-ui, sans-serif";
-    labelElement.style.fontSize = "13px";
-    labelElement.style.fontWeight = "700";
-    labelElement.style.boxShadow = "0 12px 28px rgba(15, 23, 42, 0.28)";
-    labelElement.style.whiteSpace = "nowrap";
-
-    layer.appendChild(box);
-    layer.appendChild(labelElement);
-    document.body.appendChild(layer);
-
-    const labelRect = labelElement.getBoundingClientRect();
-    const labelLeft = this.clamp(
-      boxLeft,
-      8,
-      window.innerWidth - labelRect.width - 8,
-    );
-    const preferredLabelTop = boxTop - labelRect.height - 8;
-    const labelTop =
-      preferredLabelTop >= 8 ? preferredLabelTop : boxTop + boxHeight + 8;
-
-    labelElement.style.left = `${labelLeft}px`;
-    labelElement.style.top = `${this.clamp(
-      labelTop,
-      8,
-      window.innerHeight - labelRect.height - 8,
-    )}px`;
   }
 
   private clamp(value: number, min: number, max: number) {
