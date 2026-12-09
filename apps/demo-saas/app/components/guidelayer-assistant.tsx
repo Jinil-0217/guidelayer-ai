@@ -3,17 +3,17 @@
 import {
   GuideLayer,
   type GuideLayerActionResult,
-  type GuideLayerScreenContext,
 } from "@guidelayer/sdk";
 import { type FormEvent, useEffect, useRef, useState } from "react";
 
-type ConnectionStatus = "limited" | "reconnecting" | "connected";
-
 type GuideLayerAssistantProps = {
-  status: ConnectionStatus;
   isOpen: boolean;
   onOpenChange: (open: boolean) => void;
   onStateChanged: () => void;
+  welcomeMessage?: string;
+  quickPrompts?: string[];
+  /** Accepted for compatibility with existing pages; no longer used. */
+  status?: string;
 };
 
 type AssistantMessage = {
@@ -25,34 +25,36 @@ type AssistantMessage = {
 
 type PendingAction = {
   name: string;
-  confirmationMessage: string;
+  params: Record<string, unknown>;
+  prompt: string;
 };
-
-type AgentIntent =
-  | "explain_issue"
-  | "show_fix"
-  | "request_action"
-  | "inspect_context"
-  | "fallback";
 
 type AgentResponse = {
   message: string;
-  intent: AgentIntent;
+  intent: string;
   highlightElementId: string | null;
+  highlightLabel: string | null;
   requestedAction: string | null;
+  actionParams: Record<string, unknown>;
   requiresConfirmation: boolean;
+  confirmationPrompt: string | null;
+  blockedAction: string | null;
   confidence: number;
   reasoning: string;
+  plannerSource: "llm" | "heuristic";
+  fallbackReason: string | null;
+  adjustments: string[];
 };
 
 const PANEL_Z_INDEX = 2147483000;
 const API_BASE_URL =
   process.env.NEXT_PUBLIC_GUIDELAYER_API_URL ?? "http://127.0.0.1:8000";
 
-const quickPrompts = [
-  "Why are my repositories missing?",
+const defaultQuickPrompts = [
+  "What is wrong on this page?",
   "Show me where to fix it",
   "Fix it for me",
+  "What can you see?",
 ];
 
 let messageSequence = 0;
@@ -72,46 +74,29 @@ function getResultMessage(result: GuideLayerActionResult) {
   );
 }
 
-async function requestAgentResponse(
-  question: string,
-  screenContext: GuideLayerScreenContext,
-): Promise<AgentResponse> {
-  const response = await fetch(`${API_BASE_URL}/agent/respond`, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({
-      question,
-      screenContext,
-    }),
-  });
-
-  if (!response.ok) {
-    throw new Error(
-      `GuideLayer API returned ${response.status} ${response.statusText}`,
-    );
-  }
-
-  return (await response.json()) as AgentResponse;
-}
-
 export default function GuideLayerAssistant({
-  status,
   isOpen,
   onOpenChange,
   onStateChanged,
+  welcomeMessage,
+  quickPrompts,
 }: GuideLayerAssistantProps) {
   const [input, setInput] = useState("");
   const [isThinking, setIsThinking] = useState(false);
   const [pendingAction, setPendingAction] = useState<PendingAction | null>(
     null,
   );
+  const [planner, setPlanner] = useState<{
+    source: "llm" | "heuristic";
+    confidence: number;
+  } | null>(null);
   const [messages, setMessages] = useState<AssistantMessage[]>([
     {
       id: "welcome-message",
       role: "assistant",
-      text: "Hi, I am GuideLayer. Ask me why your repositories are missing, where to fix the problem, or ask me to fix it for you.",
+      text:
+        welcomeMessage ??
+        "Hi, I am GuideLayer. I can read this screen. Ask me what is wrong, where to fix it, or ask me to fix it for you.",
     },
   ]);
 
@@ -142,101 +127,35 @@ export default function GuideLayerAssistant({
     text: string,
     tone: AssistantMessage["tone"] = "normal",
   ) {
-    setMessages((currentMessages) => [
-      ...currentMessages,
-      {
-        id: createMessageId(),
-        role,
-        text,
-        tone,
-      },
+    setMessages((current) => [
+      ...current,
+      { id: createMessageId(), role, text, tone },
     ]);
   }
 
   function highlightTarget(id: string, label: string) {
     const result = GuideLayer.highlightElement(id, {
       label,
-      durationMs: 5_000,
+      durationMs: 6_000,
     });
 
     if (!result.ok) {
       addMessage("assistant", getResultMessage(result), "error");
     }
-
-    return result;
   }
 
-  function getHighlightLabel(response: AgentResponse) {
-    if (response.highlightElementId === "github-reconnect-button") {
-      return "Reconnect GitHub here";
-    }
-
-    if (response.highlightElementId === "github-access-warning") {
-      return "GuideLayer found the access problem";
-    }
-
-    if (response.highlightElementId === "github-access-restored") {
-      return "Repository access restored";
-    }
-
-    if (response.highlightElementId === "reset-github-demo") {
-      return "The integration is connected";
-    }
-
-    return "GuideLayer target";
-  }
-
-  async function handleAgentResponse(response: AgentResponse) {
-    if (response.highlightElementId) {
-      highlightTarget(
-        response.highlightElementId,
-        getHighlightLabel(response),
-      );
-    }
-
-    if (response.requestedAction && response.requiresConfirmation) {
-      setPendingAction({
-        name: response.requestedAction,
-        confirmationMessage:
-          "Reconnect GitHub and grant access to all available repositories?",
-      });
-
-      addMessage("assistant", response.message);
-      return;
-    }
-
-    addMessage(
-      "assistant",
-      response.message,
-      response.intent === "request_action" && !response.requestedAction
-        ? "success"
-        : "normal",
-    );
-  }
-
-  async function confirmPendingAction() {
-    if (!pendingAction) {
-      return;
-    }
-
-    const actionName = pendingAction.name;
-    setPendingAction(null);
-    setIsThinking(true);
-
-    const result = await GuideLayer.runAction(
-      actionName,
-      {},
-      {
-        confirmed: true,
-      },
-    );
+  async function runAction(
+    name: string,
+    params: Record<string, unknown>,
+    confirmed: boolean,
+  ) {
+    const result = await GuideLayer.runAction(name, params, { confirmed });
 
     if (result.ok) {
       GuideLayer.clearHighlight();
-
       addMessage(
         "assistant",
-        "I started the GitHub reconnection. The repository list should update in a moment.",
+        `Done. I ran "${name}". The screen should update in a moment.`,
         "success",
       );
 
@@ -246,6 +165,61 @@ export default function GuideLayerAssistant({
     } else {
       addMessage("assistant", getResultMessage(result), "error");
     }
+  }
+
+  async function applyAgentResponse(response: AgentResponse) {
+    setPlanner({
+      source: response.plannerSource,
+      confidence: response.confidence,
+    });
+
+    if (response.highlightElementId) {
+      highlightTarget(
+        response.highlightElementId,
+        response.highlightLabel ?? "GuideLayer target",
+      );
+    }
+
+    if (response.blockedAction) {
+      addMessage("assistant", response.message, "error");
+      return;
+    }
+
+    if (response.requestedAction && response.requiresConfirmation) {
+      addMessage("assistant", response.message);
+      setPendingAction({
+        name: response.requestedAction,
+        params: response.actionParams ?? {},
+        prompt:
+          response.confirmationPrompt ??
+          `Run "${response.requestedAction}" on this screen?`,
+      });
+      return;
+    }
+
+    if (response.requestedAction) {
+      addMessage("assistant", response.message);
+      await runAction(
+        response.requestedAction,
+        response.actionParams ?? {},
+        false,
+      );
+      return;
+    }
+
+    addMessage("assistant", response.message);
+  }
+
+  async function confirmPendingAction() {
+    if (!pendingAction) {
+      return;
+    }
+
+    const action = pendingAction;
+    setPendingAction(null);
+    setIsThinking(true);
+
+    await runAction(action.name, action.params, true);
 
     setIsThinking(false);
   }
@@ -253,33 +227,47 @@ export default function GuideLayerAssistant({
   function cancelPendingAction() {
     setPendingAction(null);
     GuideLayer.clearHighlight();
-
-    addMessage(
-      "assistant",
-      "No changes were made. You can reconnect later if you want.",
-    );
+    addMessage("assistant", "No changes were made.");
   }
 
   async function submitQuestion(question: string) {
-    const trimmedQuestion = question.trim();
+    const trimmed = question.trim();
 
-    if (!trimmedQuestion || isThinking) {
+    if (!trimmed || isThinking) {
       return;
     }
 
+    const conversation = messages.slice(-6).map((message) => ({
+      role: message.role,
+      text: message.text,
+    }));
+
     setInput("");
     setPendingAction(null);
-    addMessage("user", trimmedQuestion);
+    addMessage("user", trimmed);
     setIsThinking(true);
 
     try {
       const screenContext = GuideLayer.collectScreenContext();
-      const response = await requestAgentResponse(
-        trimmedQuestion,
-        screenContext,
-      );
 
-      await handleAgentResponse(response);
+      const httpResponse = await fetch(`${API_BASE_URL}/agent/respond`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          question: trimmed,
+          screenContext,
+          conversation,
+        }),
+      });
+
+      if (!httpResponse.ok) {
+        throw new Error(
+          `GuideLayer API returned ${httpResponse.status} ${httpResponse.statusText}`,
+        );
+      }
+
+      const response = (await httpResponse.json()) as AgentResponse;
+      await applyAgentResponse(response);
     } catch (error) {
       addMessage(
         "assistant",
@@ -297,6 +285,14 @@ export default function GuideLayerAssistant({
     event.preventDefault();
     void submitQuestion(input);
   }
+
+  const prompts = quickPrompts ?? defaultQuickPrompts;
+
+  const plannerLabel = planner
+    ? `${planner.source === "llm" ? "LLM planner" : "Fallback planner"} · ${Math.round(
+        planner.confidence * 100,
+      )}% confidence`
+    : "Reading the current screen";
 
   if (!isOpen) {
     return (
@@ -352,8 +348,12 @@ export default function GuideLayerAssistant({
 
       <div className="border-b border-slate-200 bg-slate-50 px-4 py-2">
         <div className="flex items-center gap-2 text-xs text-slate-600">
-          <span className="h-2 w-2 rounded-full bg-emerald-500" />
-          Connected to GuideLayer API
+          <span
+            className={`h-2 w-2 rounded-full ${
+              planner?.source === "llm" ? "bg-violet-500" : "bg-emerald-500"
+            }`}
+          />
+          {plannerLabel}
         </div>
       </div>
 
@@ -400,7 +400,7 @@ export default function GuideLayerAssistant({
             </p>
 
             <p className="mt-1 text-sm leading-5 text-amber-950">
-              {pendingAction.confirmationMessage}
+              {pendingAction.prompt}
             </p>
 
             <div className="mt-3 flex gap-2">
@@ -411,7 +411,7 @@ export default function GuideLayerAssistant({
                 }}
                 className="rounded-lg bg-violet-600 px-3 py-2 text-xs font-semibold text-white hover:bg-violet-700"
               >
-                Confirm reconnect
+                Confirm
               </button>
 
               <button
@@ -430,7 +430,7 @@ export default function GuideLayerAssistant({
 
       <div className="border-t border-slate-200 bg-slate-50 px-3 py-3">
         <div className="mb-3 flex flex-wrap gap-1.5">
-          {quickPrompts.map((prompt) => (
+          {prompts.map((prompt) => (
             <button
               key={prompt}
               type="button"
