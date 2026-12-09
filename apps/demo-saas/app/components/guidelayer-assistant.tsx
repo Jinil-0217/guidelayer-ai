@@ -28,15 +28,26 @@ type PendingAction = {
   confirmationMessage: string;
 };
 
-type GitHubContext = {
-  status: string;
-  account: string | null;
-  availableRepositories: number | null;
-  expectedRepositories: number | null;
-  accessProblem: string | null;
+type AgentIntent =
+  | "explain_issue"
+  | "show_fix"
+  | "request_action"
+  | "inspect_context"
+  | "fallback";
+
+type AgentResponse = {
+  message: string;
+  intent: AgentIntent;
+  highlightElementId: string | null;
+  requestedAction: string | null;
+  requiresConfirmation: boolean;
+  confidence: number;
+  reasoning: string;
 };
 
 const PANEL_Z_INDEX = 2147483000;
+const API_BASE_URL =
+  process.env.NEXT_PUBLIC_GUIDELAYER_API_URL ?? "http://127.0.0.1:8000";
 
 const quickPrompts = [
   "Why are my repositories missing?",
@@ -51,37 +62,6 @@ function createMessageId() {
   return `message-${Date.now()}-${messageSequence}`;
 }
 
-function readGitHubContext(
-  screenContext: GuideLayerScreenContext,
-): GitHubContext | null {
-  const githubValue = screenContext.app.github;
-
-  if (
-    !githubValue ||
-    typeof githubValue !== "object" ||
-    Array.isArray(githubValue)
-  ) {
-    return null;
-  }
-
-  const github = githubValue as Record<string, unknown>;
-
-  return {
-    status: typeof github.status === "string" ? github.status : "unknown",
-    account: typeof github.account === "string" ? github.account : null,
-    availableRepositories:
-      typeof github.availableRepositories === "number"
-        ? github.availableRepositories
-        : null,
-    expectedRepositories:
-      typeof github.expectedRepositories === "number"
-        ? github.expectedRepositories
-        : null,
-    accessProblem:
-      typeof github.accessProblem === "string" ? github.accessProblem : null,
-  };
-}
-
 function getResultMessage(result: GuideLayerActionResult) {
   if (result.ok) {
     return `${result.action ?? "The action"} completed successfully.`;
@@ -90,6 +70,30 @@ function getResultMessage(result: GuideLayerActionResult) {
   return (
     result.reason ?? result.message ?? "The action could not be completed."
   );
+}
+
+async function requestAgentResponse(
+  question: string,
+  screenContext: GuideLayerScreenContext,
+): Promise<AgentResponse> {
+  const response = await fetch(`${API_BASE_URL}/agent/respond`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      question,
+      screenContext,
+    }),
+  });
+
+  if (!response.ok) {
+    throw new Error(
+      `GuideLayer API returned ${response.status} ${response.statusText}`,
+    );
+  }
+
+  return (await response.json()) as AgentResponse;
 }
 
 export default function GuideLayerAssistant({
@@ -162,39 +166,51 @@ export default function GuideLayerAssistant({
     return result;
   }
 
-  async function requestReconnectAction() {
-    if (status === "connected") {
-      addMessage(
-        "assistant",
-        "GitHub is already reconnected. All three expected repositories are currently available.",
-        "success",
-      );
-      return;
+  function getHighlightLabel(response: AgentResponse) {
+    if (response.highlightElementId === "github-reconnect-button") {
+      return "Reconnect GitHub here";
     }
 
-    const result = await GuideLayer.runAction("reconnect_github");
+    if (response.highlightElementId === "github-access-warning") {
+      return "GuideLayer found the access problem";
+    }
 
-    if (result.needsConfirmation) {
-      highlightTarget("github-reconnect-button", "Reconnect GitHub here");
+    if (response.highlightElementId === "github-access-restored") {
+      return "Repository access restored";
+    }
 
+    if (response.highlightElementId === "reset-github-demo") {
+      return "The integration is connected";
+    }
+
+    return "GuideLayer target";
+  }
+
+  async function handleAgentResponse(response: AgentResponse) {
+    if (response.highlightElementId) {
+      highlightTarget(
+        response.highlightElementId,
+        getHighlightLabel(response),
+      );
+    }
+
+    if (response.requestedAction && response.requiresConfirmation) {
       setPendingAction({
-        name: "reconnect_github",
+        name: response.requestedAction,
         confirmationMessage:
           "Reconnect GitHub and grant access to all available repositories?",
       });
 
-      addMessage(
-        "assistant",
-        "I found the registered reconnect action. It changes your GitHub connection, so I need your confirmation before running it.",
-      );
-
+      addMessage("assistant", response.message);
       return;
     }
 
     addMessage(
       "assistant",
-      getResultMessage(result),
-      result.ok ? "success" : "error",
+      response.message,
+      response.intent === "request_action" && !response.requestedAction
+        ? "success"
+        : "normal",
     );
   }
 
@@ -244,113 +260,6 @@ export default function GuideLayerAssistant({
     );
   }
 
-  async function answerQuestion(question: string) {
-    const normalizedQuestion = question
-      .toLowerCase()
-      .replace(/[’']/g, "")
-      .trim();
-
-    const screenContext = GuideLayer.collectScreenContext();
-    const githubContext = readGitHubContext(screenContext);
-
-    const asksToShow =
-      /(show|where|highlight|point)/.test(normalizedQuestion) &&
-      /(fix|reconnect|button|github|control)/.test(normalizedQuestion);
-
-    const asksToFix = /(fix it|fix this|reconnect|do it|resolve it|repair)/.test(
-      normalizedQuestion,
-    );
-
-    const asksWhyRepositoriesAreMissing =
-      /(why|missing|not appearing|not showing|cannot see|cant see)/.test(
-        normalizedQuestion,
-      ) && /(repository|repositories|repo|repos)/.test(normalizedQuestion);
-
-    const asksWhatAgentCanSee =
-      /(what can you see|what do you see|screen context|current context)/.test(
-        normalizedQuestion,
-      );
-
-    if (asksToShow) {
-      if (status === "connected") {
-        highlightTarget("reset-github-demo", "The integration is connected");
-
-        addMessage(
-          "assistant",
-          "The GitHub connection is already restored. I highlighted the Reset demo control because there is no remaining reconnect action.",
-          "success",
-        );
-
-        return;
-      }
-
-      const result = highlightTarget(
-        "github-reconnect-button",
-        "Reconnect GitHub here",
-      );
-
-      if (result.ok) {
-        addMessage(
-          "assistant",
-          "I highlighted Reconnect GitHub. That control starts the flow where you can grant the GitHub App access to all repositories.",
-        );
-      }
-
-      return;
-    }
-
-    if (asksToFix) {
-      await requestReconnectAction();
-      return;
-    }
-
-    if (asksWhyRepositoriesAreMissing) {
-      if (status === "connected") {
-        addMessage(
-          "assistant",
-          "The problem is already resolved. The GitHub App can currently access all three expected repositories.",
-          "success",
-        );
-
-        return;
-      }
-
-      const available = githubContext?.availableRepositories ?? 1;
-      const expected = githubContext?.expectedRepositories ?? 3;
-      const missing = Math.max(expected - available, 0);
-
-      highlightTarget(
-        "github-access-warning",
-        "GuideLayer found the access problem",
-      );
-
-      addMessage(
-        "assistant",
-        `The GitHub App was installed for selected repositories only. It can currently see ${available} of ${expected} expected repositories, so ${missing} repositories are missing. Reconnect GitHub and grant access to all repositories to restore them.`,
-      );
-
-      return;
-    }
-
-    if (asksWhatAgentCanSee) {
-      const visibleElements = screenContext.elements.filter(
-        (element) => element.visible,
-      );
-
-      addMessage(
-        "assistant",
-        `I can see route ${screenContext.route}, ${visibleElements.length} tracked UI elements, and ${screenContext.actions.length} registered actions. The current GitHub integration status is ${githubContext?.status ?? status}.`,
-      );
-
-      return;
-    }
-
-    addMessage(
-      "assistant",
-      'I currently support this GitHub integration workflow. Try "Why are my repositories missing?", "Show me where to fix it", or "Fix it for me".',
-    );
-  }
-
   async function submitQuestion(question: string) {
     const trimmedQuestion = question.trim();
 
@@ -363,12 +272,25 @@ export default function GuideLayerAssistant({
     addMessage("user", trimmedQuestion);
     setIsThinking(true);
 
-    await new Promise<void>((resolve) => {
-      window.setTimeout(resolve, 300);
-    });
+    try {
+      const screenContext = GuideLayer.collectScreenContext();
+      const response = await requestAgentResponse(
+        trimmedQuestion,
+        screenContext,
+      );
 
-    await answerQuestion(trimmedQuestion);
-    setIsThinking(false);
+      await handleAgentResponse(response);
+    } catch (error) {
+      addMessage(
+        "assistant",
+        error instanceof Error
+          ? `I could not reach the GuideLayer API. ${error.message}`
+          : "I could not reach the GuideLayer API.",
+        "error",
+      );
+    } finally {
+      setIsThinking(false);
+    }
   }
 
   function handleSubmit(event: FormEvent<HTMLFormElement>) {
@@ -431,7 +353,7 @@ export default function GuideLayerAssistant({
       <div className="border-b border-slate-200 bg-slate-50 px-4 py-2">
         <div className="flex items-center gap-2 text-xs text-slate-600">
           <span className="h-2 w-2 rounded-full bg-emerald-500" />
-          Reading the current screen
+          Connected to GuideLayer API
         </div>
       </div>
 
